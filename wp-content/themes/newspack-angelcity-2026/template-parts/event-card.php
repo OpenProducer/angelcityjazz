@@ -24,10 +24,13 @@ $price_label = tribe_get_cost( $event_id, true );
 // DICE button: match button element by class, extract ID and label text.
 // Handles both Rocco's raw paste (<button class="dice-widget-btn" ...>) and
 // the pattern-generated wrapper (<button class="...dice-widget-btn..." ...>).
-$content    = get_post_field( 'post_content', $event_id );
-$dice_id    = '';
-$dice_label = 'Buy Tickets';
-if ( preg_match( '/<button\b[^>]*class="[^"]*dice-widget-btn[^"]*"[^>]*>(.*?)<\/button>/is', $content, $m ) ) {
+// Once the event has concluded (acj_event_has_concluded() in functions.php) the card
+// shows no button at all, matching the event page.
+$is_concluded = acj_event_has_concluded( $event_id );
+$content      = get_post_field( 'post_content', $event_id );
+$dice_id      = '';
+$dice_label   = 'Buy Tickets';
+if ( ! $is_concluded && preg_match( '/<button\b[^>]*class="[^"]*dice-widget-btn[^"]*"[^>]*>(.*?)<\/button>/is', $content, $m ) ) {
 	if ( preg_match( '/data-dice-id=["\']([^"\']+)["\']/', $m[0], $m_id )
 		&& $m_id[1] !== '' && $m_id[1] !== 'YOUR-DICE-ID-HERE' ) {
 		$dice_id    = $m_id[1];
@@ -85,6 +88,7 @@ if ( preg_match( '/<button\b[^>]*class="[^"]*dice-widget-btn[^"]*"[^>]*>(.*?)<\/
 			<div class="acj-event-card__price"><?php echo esc_html( $price_label ); ?></div>
 		<?php endif; ?>
 
+		<?php if ( ! $is_concluded ) : ?>
 		<div class="acj-event-card__ticket">
 			<?php if ( $dice_id ) : ?>
 				<div class="wp-block-button is-style-outline acj-dice-button">
@@ -99,5 +103,6 @@ if ( preg_match( '/<button\b[^>]*class="[^"]*dice-widget-btn[^"]*"[^>]*>(.*?)<\/
 				</div>
 			<?php endif; ?>
 		</div>
+		<?php endif; ?>
 	</div>
 </div>
