@@ -830,6 +830,8 @@ function acj_post_has_dice_button( $post_id = null ) {
 add_action( 'wp_enqueue_scripts', function() {
     if ( ! is_singular() ) return;
     if ( ! acj_post_has_dice_button( get_queried_object_id() ) ) return;
+    // Ticket buttons are hidden on concluded events/artists, so skip the widget too.
+    if ( acj_current_page_has_concluded() ) return;
     wp_enqueue_script(
         'dice-overlay-widget',
         'https://widgets.dice.fm/dice-overlay-widget.js',
@@ -899,6 +901,198 @@ add_filter( 'render_block', function( $block_content, $block ) {
 
     return $block_content;
 }, 10, 2 );
+
+// =============================================
+// Concluded events: hide ticketing after an event ends
+// =============================================
+//
+// Once an event's end datetime has passed, these are removed at render time:
+//   Event pages:  Event Price block, DICE ticket button (Custom HTML)
+//   Artist pages: DICE ticket button, once every event in "Appearing on" has ended
+//   Schedule:     [acj_event_schedule] cards drop the DICE button (no replacement)
+// Separately, the "Related Events" synced pattern is removed from event pages when
+// its Content Loop renders no events (i.e. after the last upcoming event concludes).
+//
+// Hide only: no post content or database changes. Remove this section to undo.
+// Applies to events starting on/after ACJ_HIDE_TICKETS_SINCE, so pre-2026 pages are
+// left alone and future seasons need no manual work.
+//
+// Page cache: Batcache/Edge Cache can keep serving the old HTML for anonymous
+// visitors until the cached copy expires (5 minutes by default on Pressable).
+
+if ( ! defined( 'ACJ_HIDE_TICKETS_SINCE' ) ) {
+    define( 'ACJ_HIDE_TICKETS_SINCE', '2026-01-01 00:00:00' ); // site-local time, compared to _EventStartDate
+}
+
+/** True when the event starts on/after ACJ_HIDE_TICKETS_SINCE (i.e. this cleanup applies to it). */
+function acj_event_in_scope( $event_id ) {
+    $event_id = (int) $event_id;
+    if ( ! $event_id || 'tribe_events' !== get_post_type( $event_id ) ) {
+        return false;
+    }
+    $start = (string) get_post_meta( $event_id, '_EventStartDate', true );
+    return $start !== '' && $start >= ACJ_HIDE_TICKETS_SINCE;
+}
+
+/**
+ * True when the event's end datetime has passed and it starts on/after ACJ_HIDE_TICKETS_SINCE.
+ * Reads post meta directly (no TEC query helpers), so it works outside the main query.
+ * Prefers _EventEndDateUTC; falls back to _EventEndDate in the site timezone.
+ */
+function acj_event_has_concluded( $event_id ) {
+    static $cache = [];
+    $event_id = (int) $event_id;
+    if ( ! $event_id ) {
+        return false;
+    }
+    if ( isset( $cache[ $event_id ] ) ) {
+        return $cache[ $event_id ];
+    }
+
+    $concluded = false;
+    if ( acj_event_in_scope( $event_id ) ) {
+        $end_ts  = false;
+        $end_utc = (string) get_post_meta( $event_id, '_EventEndDateUTC', true );
+        if ( $end_utc !== '' ) {
+            $end_ts = strtotime( $end_utc . ' UTC' );
+        } else {
+            $end_local = (string) get_post_meta( $event_id, '_EventEndDate', true );
+            if ( $end_local !== '' ) {
+                try {
+                    $end_ts = ( new DateTimeImmutable( $end_local, wp_timezone() ) )->getTimestamp();
+                } catch ( Exception $e ) {
+                    $end_ts = false;
+                }
+            }
+        }
+        $concluded = $end_ts && $end_ts < time();
+    }
+
+    // Filter allows testing (e.g. force an event to "upcoming") without editing dates.
+    $cache[ $event_id ] = (bool) apply_filters( 'acj_event_has_concluded', $concluded, $event_id );
+    return $cache[ $event_id ];
+}
+
+/**
+ * Event IDs an artist page is linked to: the "Appearing on" Content Loop
+ * (newspack-blocks/homepage-articles with postType tribe_events, specificPosts),
+ * falling back to events whose ACF "Related Artists" field lists this artist.
+ */
+function acj_artist_event_ids( $artist_id ) {
+    global $wpdb;
+    $artist_id = (int) $artist_id;
+    $ids       = [];
+
+    $walk = function ( $blocks ) use ( &$walk, &$ids ) {
+        foreach ( $blocks as $block ) {
+            if ( 'newspack-blocks/homepage-articles' === ( $block['blockName'] ?? '' ) ) {
+                $attrs = $block['attrs'] ?? [];
+                if ( in_array( 'tribe_events', (array) ( $attrs['postType'] ?? [] ), true ) ) {
+                    $ids = array_merge( $ids, array_map( 'intval', (array) ( $attrs['specificPosts'] ?? [] ) ) );
+                }
+            }
+            if ( ! empty( $block['innerBlocks'] ) ) {
+                $walk( $block['innerBlocks'] );
+            }
+        }
+    };
+    $walk( parse_blocks( (string) get_post_field( 'post_content', $artist_id ) ) );
+
+    if ( ! $ids && $artist_id ) {
+        $ids = array_map( 'intval', $wpdb->get_col( $wpdb->prepare(
+            "SELECT post_id FROM {$wpdb->postmeta} WHERE meta_key = 'acj_related_artists' AND meta_value LIKE %s",
+            '%' . $wpdb->esc_like( '"' . $artist_id . '"' ) . '%'
+        ) ) );
+    }
+
+    return array_values( array_unique( array_filter( $ids ) ) );
+}
+
+/** True when the artist has at least one linked event and all of them have concluded. */
+function acj_artist_has_concluded( $artist_id ) {
+    $event_ids = acj_artist_event_ids( $artist_id );
+    if ( ! $event_ids ) {
+        return false;
+    }
+    foreach ( $event_ids as $event_id ) {
+        if ( ! acj_event_has_concluded( $event_id ) ) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/** Front-end check for the current single event or artist page. Never true in admin or REST (editor). */
+function acj_current_page_has_concluded() {
+    if ( is_admin() || ( defined( 'REST_REQUEST' ) && REST_REQUEST ) ) {
+        return false;
+    }
+    if ( is_singular( 'tribe_events' ) ) {
+        return acj_event_has_concluded( get_queried_object_id() );
+    }
+    if ( is_singular( 'acj_artist' ) ) {
+        return acj_artist_has_concluded( get_queried_object_id() );
+    }
+    return false;
+}
+
+/** True when a synced pattern (core/block ref) is the "Related Events" section. */
+function acj_is_related_events_pattern( $ref ) {
+    $titles = (array) apply_filters( 'acj_related_events_pattern_titles', [ 'Related Events' ] );
+    return in_array( trim( (string) get_post_field( 'post_title', (int) $ref ) ), $titles, true );
+}
+
+// Priority 5: runs before the DICE cleanup filter above (priority 10).
+add_filter( 'render_block', function ( $block_content, $block ) {
+    $name = $block['blockName'] ?? '';
+    if ( ! in_array( $name, [ 'core/html', 'tribe/event-price', 'core/block' ], true ) ) {
+        return $block_content;
+    }
+    if ( is_admin() || ( defined( 'REST_REQUEST' ) && REST_REQUEST ) ) {
+        return $block_content;
+    }
+    // Only touch blocks from the page's own content (not widgets or other posts).
+    if ( (int) get_the_ID() !== (int) get_queried_object_id() ) {
+        return $block_content;
+    }
+
+    $is_event = is_singular( 'tribe_events' );
+
+    // Related Events: keep while its loop lists any (upcoming) event; remove once it
+    // renders empty, which happens after the last event concludes.
+    if ( 'core/block' === $name ) {
+        if ( $is_event
+            && acj_event_in_scope( get_queried_object_id() )
+            && acj_is_related_events_pattern( $block['attrs']['ref'] ?? 0 )
+            && false === stripos( $block_content, '<article' ) ) {
+            return '';
+        }
+        return $block_content;
+    }
+
+    if ( ! acj_current_page_has_concluded() ) {
+        return $block_content;
+    }
+
+    // DICE ticket button: "Buy Tickets", "RSVP", "No Tickets Needed", etc.
+    if ( 'core/html' === $name && preg_match( '/dice-widget-btn|data-dice-id|acj-dice-button/', $block_content ) ) {
+        return '';
+    }
+
+    if ( 'tribe/event-price' === $name && $is_event ) {
+        return '';
+    }
+
+    return $block_content;
+}, 5, 2 );
+
+// Body class for any future CSS that needs to target concluded pages.
+add_filter( 'body_class', function ( $classes ) {
+    if ( acj_current_page_has_concluded() ) {
+        $classes[] = 'acj-event-concluded';
+    }
+    return $classes;
+} );
 
 //
 // 🛡 Prevent TEC from intercepting WordPress page URLs.
@@ -1002,7 +1196,8 @@ function acj_event_schedule_shortcode( $atts = [] ) {
     foreach ( $event_ids as $event_id ) {
         $event_id = (int) $event_id;
         $content  = get_post_field( 'post_content', $event_id );
-        if ( preg_match( '/data-dice-id=["\']([^"\']+)["\']/', $content, $m )
+        // Concluded events render no ticket button, so they never need the DICE script (see event-card.php).
+        if ( ! acj_event_has_concluded( $event_id ) && preg_match( '/data-dice-id=["\']([^"\']+)["\']/', $content, $m )
             && $m[1] !== '' && $m[1] !== 'YOUR-DICE-ID-HERE' ) {
             $needs_dice = true;
         }
